@@ -1,0 +1,5 @@
+(set-logic QF_ALL)
+(set-option :arrays-exp true)
+(assert (not (= (store ((as const (Array Int Int)) 0) 9 0)
+                ((as const (Array Int Int)) 0))))
+(check-sat)

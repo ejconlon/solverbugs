@@ -1,0 +1,7 @@
+(set-logic QF_SLIA)
+(declare-const x Int)
+(declare-const y Int)
+(declare-const s (Seq Int))
+(assert (= (seq.++ s (seq.unit x)) (seq.++ (seq.unit 1) (seq.unit 2))))
+(assert (= (seq.++ (seq.unit x) (seq.unit y)) (seq.++ (seq.unit 3) (seq.unit 4))))
+(check-sat)

@@ -1,0 +1,7 @@
+(set-logic QF_ALIA)
+(set-option :arrays-exp true)
+(declare-const a (Array Int Int))
+(declare-const i Int)
+(assert (= a (store ((as const (Array Int Int)) 0) i 1)))
+(assert (= a (store ((as const (Array Int Int)) 2) i 1)))
+(check-sat)

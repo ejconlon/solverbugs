@@ -1,0 +1,61 @@
+cvc5_repo := "https://github.com/cvc5/cvc5.git"
+cvc5_ref := "cvc5-1.5.0"
+cvc5_version := "1.5.0"
+tool := "../script/tool.sh"
+
+# Check out and reset cvc5 at the repro version inside ./cvc5
+checkout:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -d cvc5/.git ]; then
+        git clone --depth 1 --branch {{cvc5_ref}} {{cvc5_repo}} cvc5
+    else
+        git -C cvc5 fetch --depth 1 origin tag {{cvc5_ref}}
+        git -C cvc5 reset --hard FETCH_HEAD
+        git -C cvc5 clean -fdx -e build
+    fi
+
+# Reproduce the bug on cvc5 1.5.0
+repro: checkout
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set +e
+    output="$({{tool}} cvc5 {{cvc5_version}} --lang=smt2 --produce-models repro.smt2 2>&1)"
+    status=$?
+    set -e
+    printf '%s\n' "$output"
+    if [ "$status" -eq 0 ]; then
+        echo "Did not reproduce: cvc5 exited 0 instead of erroring" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$output" | grep -q 'write-chains connecting two different constant arrays'; then
+        echo "Unexpected cvc5 failure (expected write-chain error)" >&2
+        exit 1
+    fi
+    echo "==> Reproduced: cvc5 rejected write-chain connecting two constant arrays (exit $status)"
+
+# Apply fix.patch to ./cvc5, rebuild cvc5, and verify unsat
+fix: checkout
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f fix.patch ]; then
+        echo "No fix.patch found yet in $(pwd)" >&2
+        exit 1
+    fi
+    git -C cvc5 apply ../fix.patch
+    if [ ! -d cvc5/build ]; then
+        (cd cvc5 && ./configure.sh --auto-download)
+    fi
+    jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    cmake --build cvc5/build -j"$jobs" --target cvc5-bin
+    result="$(cvc5/build/bin/cvc5 --lang=smt2 --produce-models repro.smt2)"
+    printf '%s\n' "$result"
+    if [ "$result" != "unsat" ]; then
+        echo "Fix failed: expected 'unsat', got '$result'" >&2
+        exit 1
+    fi
+    echo "==> Verified fix: patched cvc5 returned 'unsat'"
+
+# Remove local checkouts, build directories, and generated outputs
+clean:
+    rm -rf cvc5 build out *.cpc *.pf *.raw *.log

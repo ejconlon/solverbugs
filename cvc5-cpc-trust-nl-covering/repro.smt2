@@ -1,0 +1,7 @@
+(set-logic QF_NRA)
+(declare-const a Real)
+(declare-const b Real)
+(assert (> a 0.0))
+(assert (> b 0.0))
+(assert (not (= (+ (/ a (+ a b)) (/ b (+ a b))) 1.0)))
+(check-sat)

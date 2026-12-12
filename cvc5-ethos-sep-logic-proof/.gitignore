@@ -1,0 +1,8 @@
+cvc5/
+ethos/
+build/
+out/
+*.cpc
+*.pf
+*.raw
+*.log

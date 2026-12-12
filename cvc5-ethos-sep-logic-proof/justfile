@@ -1,0 +1,140 @@
+cvc5_repo := "https://github.com/cvc5/cvc5.git"
+cvc5_ref := "cvc5-1.5.0"
+cvc5_version := "1.5.0"
+ethos_repo := "https://github.com/cvc5/ethos.git"
+ethos_ref := "ethos-0.3.0"
+ethos_version := "0.3.0"
+tool := "../script/tool.sh"
+
+# Check out and reset cvc5 and ethos at their repro versions inside ./cvc5 and ./ethos
+checkout:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -d cvc5/.git ]; then
+        git clone --depth 1 --branch {{cvc5_ref}} {{cvc5_repo}} cvc5
+    else
+        git -C cvc5 fetch --depth 1 origin tag {{cvc5_ref}}
+        git -C cvc5 reset --hard FETCH_HEAD
+        git -C cvc5 clean -fdx -e build
+    fi
+    if [ ! -d ethos/.git ]; then
+        git clone --depth 1 --branch {{ethos_ref}} {{ethos_repo}} ethos
+    else
+        git -C ethos fetch --depth 1 origin tag {{ethos_ref}}
+        git -C ethos reset --hard FETCH_HEAD
+        git -C ethos clean -fdx -e build
+    fi
+
+# Reproduce both cvc5 (:rule trust) and ethos (declare-heap parse error) bugs
+repro: checkout
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p out
+    {{tool}} cvc5 {{cvc5_version}} \
+        --dump-proofs \
+        --proof-format-mode=cpc \
+        --proof-granularity=dsl-rewrite \
+        --proof-print-reference \
+        repro.smt2 > out/repro.raw
+    head -n 1 out/repro.raw | grep -qx 'unsat'
+    sed -n '2p' out/repro.raw | grep -qx '('
+    tail -n 1 out/repro.raw | grep -qx ')'
+    sed '1,2d;$d' out/repro.raw > out/repro.cpc
+    trust_count="$(grep -c ':rule trust' out/repro.cpc || true)"
+    echo "cvc5 trust steps: ${trust_count}"
+    grep -E '^; trust ' out/repro.cpc | sort | uniq -c || true
+    if [ "$trust_count" -eq 0 ]; then
+        echo "Did not reproduce cvc5 bug: no :rule trust steps emitted" >&2
+        exit 1
+    fi
+    set +e
+    ethos_out="$({{tool}} ethos {{ethos_version}} \
+        --include=cvc5/proofs/eo/cpc/Cpc.eo \
+        --include=cvc5/proofs/eo/cpc/expert/CpcExpert.eo \
+        --reference=repro.smt2 \
+        --require-proof-of-false \
+        out/repro.cpc 2>&1)"
+    ethos_status=$?
+    set -e
+    printf '%s\n' "$ethos_out"
+    if [ "$ethos_status" -eq 0 ]; then
+        echo "Did not reproduce ethos bug: ethos accepted declare-heap reference file" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$ethos_out" | grep -q 'declare-heap'; then
+        echo "Unexpected ethos error (expected declare-heap parse error)" >&2
+        exit 1
+    fi
+    echo "==> Reproduced: cvc5 emitted ${trust_count} :rule trust steps and ethos rejected declare-heap (exit ${ethos_status})"
+
+# Apply cvc5.patch / ethos.patch (or fix.patch for cvc5), rebuild patched repo(s), and verify
+fix: checkout
+    #!/usr/bin/env bash
+    set -euo pipefail
+    CVC5_PATCH=""
+    if [ -f cvc5.patch ]; then
+        CVC5_PATCH="cvc5.patch"
+    elif [ -f fix.patch ]; then
+        CVC5_PATCH="fix.patch"
+    fi
+    ETHOS_PATCH=""
+    if [ -f ethos.patch ]; then
+        ETHOS_PATCH="ethos.patch"
+    fi
+    if [ -z "$CVC5_PATCH" ] && [ -z "$ETHOS_PATCH" ]; then
+        echo "No patch found yet in $(pwd) (expected cvc5.patch/fix.patch and/or ethos.patch)" >&2
+        exit 1
+    fi
+    jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    CVC5_CMD=("{{tool}}" cvc5 "{{cvc5_version}}")
+    if [ -n "$CVC5_PATCH" ]; then
+        git -C cvc5 apply "../${CVC5_PATCH}"
+        if git apply --numstat "$CVC5_PATCH" | awk '{print $3}' | grep -qv '^proofs/eo/'; then
+            if [ ! -d cvc5/build ]; then
+                (cd cvc5 && ./configure.sh --auto-download)
+            fi
+            cmake --build cvc5/build -j"$jobs" --target cvc5-bin
+            CVC5_CMD=("cvc5/build/bin/cvc5")
+        fi
+    fi
+    ETHOS_CMD=("{{tool}}" ethos "{{ethos_version}}")
+    if [ -n "$ETHOS_PATCH" ]; then
+        git -C ethos apply "../${ETHOS_PATCH}"
+        if [ ! -d ethos/build ]; then
+            (cd ethos && ./configure.sh)
+        fi
+        cmake --build ethos/build -j"$jobs"
+        ETHOS_CMD=("ethos/build/src/ethos")
+    fi
+    mkdir -p out
+    "${CVC5_CMD[@]}" \
+        --dump-proofs \
+        --proof-format-mode=cpc \
+        --proof-granularity=dsl-rewrite \
+        --proof-print-reference \
+        repro.smt2 > out/repro.raw
+    head -n 1 out/repro.raw | grep -qx 'unsat'
+    sed -n '2p' out/repro.raw | grep -qx '('
+    tail -n 1 out/repro.raw | grep -qx ')'
+    sed '1,2d;$d' out/repro.raw > out/repro.cpc
+    if grep -q ':rule trust' out/repro.cpc; then
+        echo "Fix incomplete: proof still contains :rule trust steps" >&2
+        grep -n ':rule trust' out/repro.cpc >&2
+        exit 1
+    fi
+    result="$("${ETHOS_CMD[@]}" \
+        --include=cvc5/proofs/eo/cpc/Cpc.eo \
+        --include=cvc5/proofs/eo/cpc/expert/CpcExpert.eo \
+        --reference=repro.smt2 \
+        --require-proof-of-false \
+        out/repro.cpc)"
+    echo "ethos: ${result}"
+    if [ "$result" != "correct" ]; then
+        echo "Fix failed: expected 'correct', got '${result}'" >&2
+        exit 1
+    fi
+    echo "==> Verified fix: ethos reported 'correct' with zero trust steps"
+
+# Remove local checkouts, build directories, and generated outputs
+clean:
+    rm -rf cvc5 ethos build out *.cpc *.pf *.raw *.log

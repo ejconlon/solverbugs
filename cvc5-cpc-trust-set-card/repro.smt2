@@ -1,0 +1,7 @@
+(set-logic QF_ALL)
+(set-option :sets-exp true)
+(declare-const s (Set Int))
+(assert (set.member 0 s))
+(assert (set.member 1 s))
+(assert (not (>= (set.card s) 2)))
+(check-sat)

@@ -1,0 +1,5 @@
+(set-logic QF_ALL)
+(declare-heap (Int Int))
+(assert (not (=> (and (sep (pto 2 0) true) (sep (pto 3 0) true))
+                 (sep (pto 2 0) (pto 3 0) true))))
+(check-sat)

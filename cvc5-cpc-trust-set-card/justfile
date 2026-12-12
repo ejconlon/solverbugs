@@ -1,0 +1,107 @@
+cvc5_repo := "https://github.com/cvc5/cvc5.git"
+cvc5_ref := "cvc5-1.5.0"
+cvc5_version := "1.5.0"
+ethos_version := "0.3.0"
+tool := "../script/tool.sh"
+
+# Check out and reset cvc5 at the repro version inside ./cvc5
+checkout:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -d cvc5/.git ]; then
+        git clone --depth 1 --branch {{cvc5_ref}} {{cvc5_repo}} cvc5
+    else
+        git -C cvc5 fetch --depth 1 origin tag {{cvc5_ref}}
+        git -C cvc5 reset --hard FETCH_HEAD
+        git -C cvc5 clean -fdx -e build
+    fi
+
+# Reproduce the bug on cvc5 1.5.0 + ethos 0.3.0
+repro: checkout
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p out
+    for case_file in repro.smt2 repro_rewrite.smt2; do
+        stem="${case_file%.smt2}"
+        {{tool}} cvc5 {{cvc5_version}} \
+            --dump-proofs \
+            --proof-format-mode=cpc \
+            --proof-granularity=dsl-rewrite \
+            --proof-print-reference \
+            "$case_file" > "out/${stem}.raw"
+        head -n 1 "out/${stem}.raw" | grep -qx 'unsat'
+        sed -n '2p' "out/${stem}.raw" | grep -qx '('
+        tail -n 1 "out/${stem}.raw" | grep -qx ')'
+        sed '1,2d;$d' "out/${stem}.raw" > "out/${stem}.cpc"
+        echo "=== ${case_file} ==="
+        grep -E '^; trust |:rule trust' "out/${stem}.cpc" || {
+            echo "Did not reproduce on ${case_file}: no :rule trust step emitted" >&2
+            exit 1
+        }
+        result="$({{tool}} ethos {{ethos_version}} \
+            --include=cvc5/proofs/eo/cpc/Cpc.eo \
+            --include=cvc5/proofs/eo/cpc/expert/CpcExpert.eo \
+            --reference="$case_file" \
+            --require-proof-of-false \
+            "out/${stem}.cpc")"
+        echo "ethos: ${result}"
+        if [ "$result" != "incomplete" ]; then
+            echo "Unexpected ethos result on ${case_file}: expected 'incomplete', got '${result}'" >&2
+            exit 1
+        fi
+    done
+    echo "==> Reproduced: cvc5 emitted :rule trust steps for set.card (ethos reported 'incomplete')"
+
+# Apply fix.patch to ./cvc5, rebuild if C++ sources changed, and verify complete CPC proofs
+fix: checkout
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f fix.patch ]; then
+        echo "No fix.patch found yet in $(pwd)" >&2
+        exit 1
+    fi
+    git -C cvc5 apply ../fix.patch
+    CVC5_CMD=("{{tool}}" cvc5 "{{cvc5_version}}")
+    if git apply --numstat fix.patch | awk '{print $3}' | grep -qv '^proofs/eo/'; then
+        if [ ! -d cvc5/build ]; then
+            (cd cvc5 && ./configure.sh --auto-download)
+        fi
+        jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+        cmake --build cvc5/build -j"$jobs" --target cvc5-bin
+        CVC5_CMD=("cvc5/build/bin/cvc5")
+    fi
+    mkdir -p out
+    for case_file in repro.smt2 repro_rewrite.smt2; do
+        stem="${case_file%.smt2}"
+        "${CVC5_CMD[@]}" \
+            --dump-proofs \
+            --proof-format-mode=cpc \
+            --proof-granularity=dsl-rewrite \
+            --proof-print-reference \
+            "$case_file" > "out/${stem}.raw"
+        head -n 1 "out/${stem}.raw" | grep -qx 'unsat'
+        sed -n '2p' "out/${stem}.raw" | grep -qx '('
+        tail -n 1 "out/${stem}.raw" | grep -qx ')'
+        sed '1,2d;$d' "out/${stem}.raw" > "out/${stem}.cpc"
+        if grep -q ':rule trust' "out/${stem}.cpc"; then
+            echo "Fix incomplete on ${case_file}: proof still contains :rule trust steps" >&2
+            grep -n ':rule trust' "out/${stem}.cpc" >&2
+            exit 1
+        fi
+        result="$({{tool}} ethos {{ethos_version}} \
+            --include=cvc5/proofs/eo/cpc/Cpc.eo \
+            --include=cvc5/proofs/eo/cpc/expert/CpcExpert.eo \
+            --reference="$case_file" \
+            --require-proof-of-false \
+            "out/${stem}.cpc")"
+        echo "${case_file}: ethos=${result}"
+        if [ "$result" != "correct" ]; then
+            echo "Fix failed on ${case_file}: expected 'correct', got '${result}'" >&2
+            exit 1
+        fi
+    done
+    echo "==> Verified fix: ethos reported 'correct' with zero trust steps on both set.card cases"
+
+# Remove local checkouts, build directories, and generated outputs
+clean:
+    rm -rf cvc5 build out *.cpc *.pf *.raw *.log
