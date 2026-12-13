@@ -5,7 +5,7 @@
 - **Affected versions:** `cvc5` 1.5.0 (tag `cvc5-1.5.0`, commit `2a078f0693`) with `ethos` 0.3.0 (tag `ethos-0.3.0`).
 - **Component:** `cvc5` nonlinear arithmetic CAD covering proof generation (`src/theory/arith/nl/coverings/`).
 - **Upstream status:** Known architectural gap in `cvc5` CAD covering proof production; no dedicated open issue found on `cvc5/cvc5`.
-- **Patch status:** Not yet written (`fix.patch` absent).
+- **Patch status:** Not feasible as a localized patch (`fix.patch` absent; requires a full CAD proof calculus in `cvc5` and CPC).
 
 ## Minimal reproduction
 
@@ -25,6 +25,10 @@ See [repro.smt2](repro.smt2):
 
 - **Observed:** `cvc5` returns `unsat`, emitting 17 `:rule trust` steps (`ARITH_NL_COVERING_DIRECT` and `ARITH_NL_COVERING_RECURSIVE`), and `ethos` prints `incomplete`.
 - **Expected:** Complete CPC proof with zero `:rule trust` steps, where `ethos` prints `correct`.
+
+## Fix status
+
+Not fixed locally. In `cvc5` 1.5.0, `CoveringsProofGenerator` (`src/theory/arith/nl/coverings/proof_generator.cpp`) explicitly emits `TrustId::ARITH_NL_COVERING_DIRECT` and `TrustId::ARITH_NL_COVERING_RECURSIVE` for LibPoly cylindrical algebraic decomposition (CAD) covering cells over real algebraic root bounds (`@indexed_root_predicate`), and `CoveringsProofRuleChecker` (`src/theory/arith/nl/coverings/proof_checker.h`) performs no checking. Replacing those `:rule trust` steps soundly requires certifying real root isolation, sign-invariant cell intervals, and resultant/discriminant projections in Eunoia/CPC, which is an active multi-component upstream architecture effort rather than a localized bug fix.
 
 ## Usage
 

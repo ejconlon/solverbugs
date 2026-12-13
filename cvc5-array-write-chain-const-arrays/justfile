@@ -1,6 +1,7 @@
 cvc5_repo := "https://github.com/cvc5/cvc5.git"
 cvc5_ref := "cvc5-1.5.0"
 cvc5_version := "1.5.0"
+ethos_version := "0.3.0"
 tool := "../script/tool.sh"
 
 # Check out and reset cvc5 at the repro version inside ./cvc5
@@ -44,7 +45,9 @@ fix: checkout
     fi
     git -C cvc5 apply ../fix.patch
     if [ ! -d cvc5/build ]; then
-        (cd cvc5 && ./configure.sh --auto-download)
+        ninja_flag=""
+        if command -v ninja >/dev/null 2>&1; then ninja_flag="--ninja"; fi
+        (cd cvc5 && ./configure.sh unrestricted --assertions --unit-testing $ninja_flag --auto-download)
     fi
     jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
     cmake --build cvc5/build -j"$jobs" --target cvc5-bin
@@ -55,6 +58,30 @@ fix: checkout
         exit 1
     fi
     echo "==> Verified fix: patched cvc5 returned 'unsat'"
+
+# Apply fix.patch and run all cvc5 repository tests plus CPC checks on focused UNSAT tests
+test: checkout
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f fix.patch ]; then
+        echo "No fix.patch found yet in $(pwd)" >&2
+        exit 1
+    fi
+    git -C cvc5 apply ../fix.patch
+    {{tool}} ethos {{ethos_version}} --help >/dev/null
+    bin_root="${SOLVERBUGS_BIN_DIR:-$(cd .. && pwd)/.bin}"
+    mkdir -p cvc5/deps/bin
+    ln -sf "${bin_root}/ethos-{{ethos_version}}/ethos" cvc5/deps/bin/ethos
+    if [ ! -d cvc5/build ]; then
+        ninja_flag=""
+        if command -v ninja >/dev/null 2>&1; then ninja_flag="--ninja"; fi
+        (cd cvc5 && ./configure.sh unrestricted --assertions --unit-testing $ninja_flag --auto-download)
+    fi
+    jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    cmake --build cvc5/build -j"$jobs" --target build-tests
+    ctest --test-dir cvc5/build --output-on-failure -LE "regress[3-4]" -j"$jobs"
+    RUN_REGRESSION_ARGS='--tester cpc' ctest --test-dir cvc5/build --output-on-failure \
+        -R 'regress0/arrays/const-arr-write-chain-.*-unsat\.smt2' -j"$jobs"
 
 # Remove local checkouts, build directories, and generated outputs
 clean:

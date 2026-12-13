@@ -67,6 +67,44 @@ repro: checkout
     fi
     echo "==> Reproduced: cvc5 emitted ${trust_count} :rule trust steps and ethos rejected declare-heap (exit ${ethos_status})"
 
+# Apply ethos.patch to ./ethos, rebuild ethos, and verify declare-heap parses cleanly
+fix-ethos: checkout
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f ethos.patch ]; then
+        echo "No ethos.patch found in $(pwd)" >&2
+        exit 1
+    fi
+    jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    git -C ethos apply ../ethos.patch
+    if [ ! -d ethos/build ]; then
+        (cd ethos && ./configure.sh)
+    fi
+    cmake --build ethos/build -j"$jobs"
+    mkdir -p out
+    {{tool}} cvc5 {{cvc5_version}} \
+        --dump-proofs \
+        --proof-format-mode=cpc \
+        --proof-granularity=dsl-rewrite \
+        --proof-print-reference \
+        repro.smt2 > out/repro.raw
+    head -n 1 out/repro.raw | grep -qx 'unsat'
+    sed -n '2p' out/repro.raw | grep -qx '('
+    tail -n 1 out/repro.raw | grep -qx ')'
+    sed '1,2d;$d' out/repro.raw > out/repro.cpc
+    result="$(ethos/build/src/ethos \
+        --include=cvc5/proofs/eo/cpc/Cpc.eo \
+        --include=cvc5/proofs/eo/cpc/expert/CpcExpert.eo \
+        --reference=repro.smt2 \
+        --require-proof-of-false \
+        out/repro.cpc)"
+    echo "ethos: ${result}"
+    if [ "$result" != "incomplete" ] && [ "$result" != "correct" ]; then
+        echo "Ethos fix failed: unexpected output '${result}'" >&2
+        exit 1
+    fi
+    echo "==> Verified ethos fix: declare-heap parsed cleanly (ethos reported '${result}')"
+
 # Apply cvc5.patch / ethos.patch (or fix.patch for cvc5), rebuild patched repo(s), and verify
 fix: checkout
     #!/usr/bin/env bash
@@ -91,7 +129,7 @@ fix: checkout
         git -C cvc5 apply "../${CVC5_PATCH}"
         if git apply --numstat "$CVC5_PATCH" | awk '{print $3}' | grep -qv '^proofs/eo/'; then
             if [ ! -d cvc5/build ]; then
-                (cd cvc5 && ./configure.sh --auto-download)
+                (cd cvc5 && ./configure.sh unrestricted --auto-download)
             fi
             cmake --build cvc5/build -j"$jobs" --target cvc5-bin
             CVC5_CMD=("cvc5/build/bin/cvc5")
@@ -134,6 +172,48 @@ fix: checkout
         exit 1
     fi
     echo "==> Verified fix: ethos reported 'correct' with zero trust steps"
+
+# Apply ethos.patch and run all ethos repository tests
+test-ethos: checkout
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f ethos.patch ]; then
+        echo "No ethos.patch found in $(pwd)" >&2
+        exit 1
+    fi
+    jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    git -C ethos apply ../ethos.patch
+    if [ ! -d ethos/build ]; then
+        (cd ethos && ./configure.sh)
+    fi
+    cmake --build ethos/build -j"$jobs"
+    ctest --test-dir ethos/build --output-on-failure -j"$jobs"
+
+# Run all repo tests for available patch(es) (ethos.patch and, if present, cvc5.patch/fix.patch)
+test: test-ethos
+    #!/usr/bin/env bash
+    set -euo pipefail
+    CVC5_PATCH=""
+    if [ -f cvc5.patch ]; then
+        CVC5_PATCH="cvc5.patch"
+    elif [ -f fix.patch ]; then
+        CVC5_PATCH="fix.patch"
+    fi
+    if [ -z "$CVC5_PATCH" ]; then
+        echo "==> ethos repo tests passed (no cvc5.patch present yet)"
+        exit 0
+    fi
+    git -C cvc5 apply "../${CVC5_PATCH}"
+    mkdir -p cvc5/deps/bin
+    ln -sf "$(pwd)/ethos/build/src/ethos" cvc5/deps/bin/ethos
+    if [ ! -d cvc5/build ]; then
+        ninja_flag=""
+        if command -v ninja >/dev/null 2>&1; then ninja_flag="--ninja"; fi
+        (cd cvc5 && ./configure.sh unrestricted --assertions --unit-testing $ninja_flag --auto-download)
+    fi
+    jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    cmake --build cvc5/build -j"$jobs" --target build-tests
+    ctest --test-dir cvc5/build --output-on-failure -LE "regress[3-4]" -j"$jobs"
 
 # Remove local checkouts, build directories, and generated outputs
 clean:

@@ -1,0 +1,92 @@
+--- a/src/tokens.h
++++ b/src/tokens.h
+@@ -33,6 +33,7 @@
+   DECLARE_DATATYPE,
+   DECLARE_DATATYPES,
+   DECLARE_FUN,
++  DECLARE_HEAP,
+   DECLARE_PARAMETERIZED_CONST,
+   DECLARE_RULE,
+   DECLARE_SORT,
+--- a/src/tokens.cpp
++++ b/src/tokens.cpp
+@@ -31,6 +31,7 @@
+     case Token::DECLARE_DATATYPE: o << "DECLARE_DATATYPE"; break;
+     case Token::DECLARE_DATATYPES: o << "DECLARE_DATATYPES"; break;
+     case Token::DECLARE_FUN: o << "DECLARE_FUN"; break;
++    case Token::DECLARE_HEAP: o << "DECLARE_HEAP"; break;
+     case Token::DECLARE_PARAMETERIZED_CONST: o << "DECLARE_PARAMETERIZED_CONST"; break;
+     case Token::DECLARE_RULE: o << "DECLARE_RULE"; break;
+     case Token::DECLARE_SORT: o << "DECLARE_SORT"; break;
+--- a/src/cmd_parser.cpp
++++ b/src/cmd_parser.cpp
+@@ -52,6 +52,7 @@
+     // only used in smt2 queries
+     d_table["assert"] = Token::ASSERT;
+     d_table["declare-fun"] = Token::DECLARE_FUN;
++    d_table["declare-heap"] = Token::DECLARE_HEAP;
+     d_table["define-const"] = Token::DEFINE_CONST;
+     d_table["define-fun"] = Token::DEFINE_FUN;
+     d_table["define-sort"] = Token::DEFINE_SORT;
+@@ -1090,6 +1091,16 @@
+       d_state.addReferenceAssert(a);
+     }
+     break;
++    // (declare-heap (<sort> <sort>))
++    case Token::DECLARE_HEAP:
++    {
++      std::vector<Expr> sorts = d_eparser.parseTypeList();
++      if (sorts.size() != 2)
++      {
++        d_lex.parseError("Expected 2 sorts in declare-heap");
++      }
++    }
++    break;
+     // (check-sat)
+     case Token::CHECK_SAT:
+     {
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -143,6 +143,7 @@
+     simple-lra-reference.eo
+     check-sat-assuming-reference.eo
+     reference-query-commands.eo
++    reference-declare-heap.eo
+     reference-reset-assertions.eo
+     reference-commands-after-check-sat.pf
+     reference-indexed-opaque.eo
+@@ -475,3 +476,5 @@
+                 "Error: .*include-dir-fail.eo:[0-9]+.[0-9]+: Cannot include file")
+ ethos_fail_test(reset-signature-fail.eo
+                 "Error: .*reset-signature-fail.eo:[0-9]+.[0-9]+: Cannot use reset in signature files")
++ethos_fail_test(reference-declare-heap-fail.eo
++                "Expected 2 sorts in declare-heap")
+--- /dev/null
++++ b/tests/reference-declare-heap.eo
+@@ -0,0 +1,6 @@
++; regression: declare-heap is accepted in smt2 reference files
++(declare-const Int Type)
++(declare-consts <numeral> Int)
++(declare-parameterized-const pto ((U Type :implicit) (T Type :implicit)) (-> U T Bool))
++(reference "reference-declare-heap.smt2")
++(assume @p0 (pto 2 0))
+--- /dev/null
++++ b/tests/reference-declare-heap.smt2
+@@ -0,0 +1,5 @@
++; not a regression, to be used by reference commands
++(set-logic QF_ALL)
++(declare-heap (Int Int))
++(assert (pto 2 0))
++(check-sat)
+--- /dev/null
++++ b/tests/reference-declare-heap-fail.eo
+@@ -0,0 +1,2 @@
++(declare-const Int Type)
++(reference "reference-declare-heap-fail.smt2")
+--- /dev/null
++++ b/tests/reference-declare-heap-fail.smt2
+@@ -0,0 +1,4 @@
++; not a regression, to be used by reference commands
++(set-logic QF_ALL)
++(declare-heap (Int))
++(check-sat)

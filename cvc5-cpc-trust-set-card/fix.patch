@@ -1,0 +1,308 @@
+--- a/include/cvc5/cvc5_proof_rule.h
++++ b/include/cvc5/cvc5_proof_rule.h
+@@ -1661,6 +1661,19 @@
+    */
+   EVALUE(SETS_FILTER_DOWN),
+   /**
++   * **Sets -- Non-negative cardinality**
++   *
++   * Concludes (>= (set.card S) 0) for any set term S.
++   */
++  EVALUE(SETS_CARD_POSITIVE),
++  /**
++   * **Sets -- Minimal cardinality from distinct members**
++   *
++   * Given (set.member x_1 S) ... (set.member x_k S) and (distinct x_1 ... x_k)
++   * when k > 1, concludes (>= (set.card S) k).
++   */
++  EVALUE(SETS_CARD_MINIMAL),
++  /**
+    * \verbatim embed:rst:leading-asterisk
+    * **Bags -- Non-negative multiplicity**
+    *
+--- a/src/api/cpp/cvc5_proof_rule_template.cpp
++++ b/src/api/cpp/cvc5_proof_rule_template.cpp
+@@ -138,6 +138,8 @@
+     case ProofRule::SETS_CHOOSE_MEMBER: return "SETS_CHOOSE_MEMBER";
+     case ProofRule::SETS_FILTER_DOWN: return "SETS_FILTER_DOWN";
+     case ProofRule::SETS_FILTER_UP: return "SETS_FILTER_UP";
++    case ProofRule::SETS_CARD_POSITIVE: return "SETS_CARD_POSITIVE";
++    case ProofRule::SETS_CARD_MINIMAL: return "SETS_CARD_MINIMAL";
+     //================================================= Bags rules
+     case ProofRule::BAGS_COUNT_NON_NEG: return "BAGS_COUNT_NON_NEG";
+     case ProofRule::BAGS_COUNT_DEF: return "BAGS_COUNT_DEF";
+--- a/src/proof/eo/eo_printer.cpp
++++ b/src/proof/eo/eo_printer.cpp
+@@ -294,6 +294,8 @@
+     case ProofRule::ARITH_TRANS_SINE_TANGENT_PI:
+     case ProofRule::SETS_FILTER_UP:
+     case ProofRule::SETS_FILTER_DOWN:
++    case ProofRule::SETS_CARD_POSITIVE:
++    case ProofRule::SETS_CARD_MINIMAL:
+     case ProofRule::BAGS_COUNT_NON_NEG:
+     case ProofRule::BAGS_COUNT_DEF:
+     case ProofRule::BAGS_MAKE_SPLIT:
+--- a/src/theory/sets/proof_checker.cpp
++++ b/src/theory/sets/proof_checker.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "expr/skolem_manager.h"
+ #include "theory/sets/set_reduction.h"
++#include "util/rational.h"
+ 
+ namespace cvc5::internal {
+ namespace theory {
+@@ -31,6 +32,8 @@
+   pc->registerChecker(ProofRule::SETS_CHOOSE_MEMBER, this);
+   pc->registerChecker(ProofRule::SETS_FILTER_UP, this);
+   pc->registerChecker(ProofRule::SETS_FILTER_DOWN, this);
++  pc->registerChecker(ProofRule::SETS_CARD_POSITIVE, this);
++  pc->registerChecker(ProofRule::SETS_CARD_MINIMAL, this);
+ }
+ 
+ Node SetsProofRuleChecker::checkInternal(ProofRule id,
+@@ -105,6 +108,54 @@
+     Node pred = nm->mkNode(Kind::APPLY_UF, mem[1][0], mem[0]);
+     return nm->mkNode(Kind::AND, nmem, pred);
+   }
++  else if (id == ProofRule::SETS_CARD_POSITIVE)
++  {
++    Assert(children.empty());
++    Assert(args.size() == 1);
++    if (!args[0].getType().isSet())
++    {
++      return Node::null();
++    }
++    Node card = nm->mkNode(Kind::SET_CARD, args[0]);
++    return nm->mkNode(Kind::GEQ, card, nm->mkConstInt(Rational(0)));
++  }
++  else if (id == ProofRule::SETS_CARD_MINIMAL)
++  {
++    Assert(args.size() == 1);
++    if (children.empty() || !args[0].getType().isSet())
++    {
++      return Node::null();
++    }
++    Node s = args[0];
++    size_t k = 0;
++    if (children.size() == 1)
++    {
++      if (children[0].getKind() != Kind::SET_MEMBER || children[0][1] != s)
++      {
++        return Node::null();
++      }
++      k = 1;
++    }
++    else
++    {
++      k = children.size() - 1;
++      Node dist = children.back();
++      if (dist.getKind() != Kind::DISTINCT || dist.getNumChildren() != k)
++      {
++        return Node::null();
++      }
++      for (size_t i = 0; i < k; ++i)
++      {
++        if (children[i].getKind() != Kind::SET_MEMBER || children[i][1] != s
++            || children[i][0] != dist[i])
++        {
++          return Node::null();
++        }
++      }
++    }
++    Node card = nm->mkNode(Kind::SET_CARD, s);
++    return nm->mkNode(Kind::GEQ, card, nm->mkConstInt(Rational(k)));
++  }
+   // no rule
+   return Node::null();
+ }
+--- a/src/theory/sets/infer_proof_cons.cpp
++++ b/src/theory/sets/infer_proof_cons.cpp
+@@ -452,6 +452,28 @@
+       success = CDProof::isSame(res, conc);
+     }
+     break;
++    case InferenceId::SETS_CARD_POSITIVE:
++    {
++      if (assumps.empty() && conc.getKind() == Kind::GEQ
++          && conc[0].getKind() == Kind::SET_CARD)
++      {
++        Node res =
++            psb.tryStep(ProofRule::SETS_CARD_POSITIVE, {}, {conc[0][0]});
++        success = CDProof::isSame(res, conc);
++      }
++    }
++    break;
++    case InferenceId::SETS_CARD_MINIMAL:
++    {
++      if (!assumps.empty() && conc.getKind() == Kind::GEQ
++          && conc[0].getKind() == Kind::SET_CARD)
++      {
++        Node res =
++            psb.tryStep(ProofRule::SETS_CARD_MINIMAL, assumps, {conc[0][0]});
++        success = CDProof::isSame(res, conc);
++      }
++    }
++    break;
+     default: Trace("sets-ipc") << "Unhandled " << id; break;
+   }
+   if (success)
+--- a/src/theory/sets/theory_sets_rewriter.cpp
++++ b/src/theory/sets/theory_sets_rewriter.cpp
+@@ -311,12 +311,9 @@
+       {
+         return RewriteResponse(REWRITE_DONE, node);
+       }
+-      if (node[0].isConst())
++      if (node[0].getKind() == Kind::SET_EMPTY)
+       {
+-        std::set<Node> elements =
+-            NormalForm::getElementsFromNormalConstant(node[0]);
+-        return RewriteResponse(REWRITE_DONE,
+-                               nm->mkConstInt(Rational(elements.size())));
++        return RewriteResponse(REWRITE_DONE, nm->mkConstInt(Rational(0)));
+       }
+       else if (node[0].getKind() == Kind::SET_SINGLETON)
+       {
+@@ -334,7 +331,8 @@
+                  Kind::SET_CARD,
+                  nodeManager()->mkNode(
+                      Kind::SET_INTER, node[0][0], node[0][1]))});
+-        return RewriteResponse(REWRITE_DONE, ret);
++        return RewriteResponse(
++            node[0].isConst() ? REWRITE_AGAIN_FULL : REWRITE_DONE, ret);
+       }
+       else if (node[0].getKind() == Kind::SET_MINUS)
+       {
+@@ -345,7 +343,15 @@
+                  Kind::SET_CARD,
+                  nodeManager()->mkNode(
+                      Kind::SET_INTER, node[0][0], node[0][1]))});
+-        return RewriteResponse(REWRITE_DONE, ret);
++        return RewriteResponse(
++            node[0].isConst() ? REWRITE_AGAIN_FULL : REWRITE_DONE, ret);
++      }
++      else if (node[0].isConst())
++      {
++        std::set<Node> elements =
++            NormalForm::getElementsFromNormalConstant(node[0]);
++        return RewriteResponse(REWRITE_DONE,
++                               nm->mkConstInt(Rational(elements.size())));
+       }
+       break;
+     }
+--- a/proofs/eo/cpc/expert/rules/SetsExt.eo
++++ b/proofs/eo/cpc/expert/rules/SetsExt.eo
+@@ -30,3 +30,69 @@
+   :args (P)
+   :conclusion (= (set.member x (set.filter P S)) (P x))
+ )
++
++;;;;; ProofRule::SETS_CARD_POSITIVE
++
++; rule: sets_card_positive
++; implements: ProofRule::SETS_CARD_POSITIVE
++; args:
++; - S (Set T): A set term.
++; conclusion: The cardinality of S is non-negative.
++(declare-rule sets_card_positive ((T Type) (S (Set T)))
++  :args (S)
++  :conclusion (>= (set.card S) 0)
++)
++
++;;;;; ProofRule::SETS_CARD_MINIMAL
++
++; program: $sets_card_minimal_rec
++; args:
++; - S (Set T): The set term whose cardinality is bounded below.
++; - F Bool: The remaining premise list (right-nested `and` list).
++; - xs (@TList T): Accumulated member terms seen so far (in reverse).
++; return: >
++;   The number of provably distinct members of S verified in F.
++(program $sets_card_minimal_rec
++  ((T Type) (S (Set T)) (x T) (F Bool :list) (xs (@TList T)) (ds (@TList T) :list))
++  :signature ((Set T) Bool (@TList T)) Int
++  (
++  ; Accumulate member premises
++  (($sets_card_minimal_rec S (and (set.member x S) F) xs)
++    ($sets_card_minimal_rec S F (_ @tlist x xs)))
++  ; Final distinct premise: must match the accumulated members in order
++  (($sets_card_minimal_rec S (_ and (distinct ds) true) xs)
++    (eo::requires (eo::list_rev @tlist xs) ds (eo::list_len @tlist ds)))
++  )
++)
++
++; program: $sets_card_minimal
++; args:
++; - S (Set T): The set term whose cardinality is bounded below.
++; - F Bool: The premise list (right-nested `and` list).
++; return: >
++;   The number of provably distinct members of S verified in F.
++(program $sets_card_minimal
++  ((T Type) (S (Set T)) (x T) (F Bool :list))
++  :signature ((Set T) Bool) Int
++  (
++  ; Single member case (no distinct premise required)
++  (($sets_card_minimal S (_ and (set.member x S) true)) 1)
++  ; Multiple members: accumulate and verify trailing distinct premise
++  (($sets_card_minimal S (and (set.member x S) F))
++    ($sets_card_minimal_rec S F (_ @tlist x (@tlist.nil (eo::typeof x)))))
++  )
++)
++
++; rule: sets_card_minimal
++; implements: ProofRule::SETS_CARD_MINIMAL
++; premises:
++; - F [:list]: Memberships (set.member x_1 S) ... (set.member x_k S), followed
++;              by (distinct x_1 ... x_k) when k > 1.
++; args:
++; - S (Set T): The set term.
++; conclusion: (>= (set.card S) k).
++(declare-rule sets_card_minimal ((T Type) (S (Set T)) (F Bool))
++  :premise-list F and
++  :args (S)
++  :conclusion (>= (set.card S) ($sets_card_minimal S F))
++)
+--- a/test/regress/cli/CMakeLists.txt
++++ b/test/regress/cli/CMakeLists.txt
+@@ -1710,6 +1710,9 @@
+   regress0/proofs/cpc-define-fun-ho-order.smt2
+   regress0/proofs/cpc-define-fun-sharing.smt2
+   regress0/proofs/cpc-no-let.smt2
++  regress0/proofs/cpc-sets-card-minimal.smt2
++  regress0/proofs/cpc-sets-card-positive.smt2
++  regress0/proofs/cpc-sets-card-const-union.smt2
+   regress0/proofs/bv-ite-const-cond.smt2
+   regress0/proofs/bv-mul-pow2-neg-middle.smt2
+   regress0/proofs/bvrewrite-concat-merge.smt2
+--- /dev/null
++++ b/test/regress/cli/regress0/proofs/cpc-sets-card-minimal.smt2
+@@ -0,0 +1,9 @@
++; REQUIRES: unrestricted-mode
++; COMMAND-LINE: --sets-exp --check-proofs --check-proofs-complete --proof-granularity=dsl-rewrite
++; EXPECT: unsat
++(set-logic QF_ALL)
++(declare-const s (Set Int))
++(assert (set.member 0 s))
++(assert (set.member 1 s))
++(assert (not (>= (set.card s) 2)))
++(check-sat)
+--- /dev/null
++++ b/test/regress/cli/regress0/proofs/cpc-sets-card-positive.smt2
+@@ -0,0 +1,7 @@
++; REQUIRES: unrestricted-mode
++; COMMAND-LINE: --sets-exp --check-proofs --check-proofs-complete --proof-granularity=dsl-rewrite
++; EXPECT: unsat
++(set-logic QF_ALL)
++(declare-const s (Set Int))
++(assert (< (set.card s) 0))
++(check-sat)
+--- /dev/null
++++ b/test/regress/cli/regress0/proofs/cpc-sets-card-const-union.smt2
+@@ -0,0 +1,6 @@
++; REQUIRES: unrestricted-mode
++; COMMAND-LINE: --sets-exp --check-proofs --check-proofs-complete --proof-granularity=dsl-rewrite
++; EXPECT: unsat
++(set-logic QF_ALL)
++(assert (not (= (set.card (set.union (set.singleton 0) (set.singleton 1))) 2)))
++(check-sat)

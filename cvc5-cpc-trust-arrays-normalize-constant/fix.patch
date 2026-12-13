@@ -1,0 +1,199 @@
+--- a/src/rewriter/basic_rewrite_rcons.h
++++ b/src/rewriter/basic_rewrite_rcons.h
+@@ -403,6 +403,16 @@
+    */
+   bool ensureProofMacroArraysNormalizeOp(CDProof* cdp, const Node& eq);
+   /**
++   * Elaborate a rewrite eq that was proven by
++   * ProofRewriteRule::MACRO_ARRAYS_NORMALIZE_CONSTANT.
++   *
++   * @param cdp The proof to add to.
++   * @param eq The rewrite proven by
++   * ProofRewriteRule::MACRO_ARRAYS_NORMALIZE_CONSTANT.
++   * @return true if added a closed proof of eq to cdp.
++   */
++  bool ensureProofMacroArraysNormalizeConstant(CDProof* cdp, const Node& eq);
++  /**
+    * @param cdp The proof to add to.
+    * @param eq The rewrite that can be proven by ProofRule::ARITH_POLY_NORM_REL.
+    * @return true if added a closed proof of eq to cdp.
+--- a/src/rewriter/basic_rewrite_rcons.cpp
++++ b/src/rewriter/basic_rewrite_rcons.cpp
+@@ -14,10 +14,12 @@
+ #include "rewriter/basic_rewrite_rcons.h"
+ 
+ #include "expr/aci_norm.h"
++#include "expr/array_store_all.h"
+ #include "expr/nary_term_util.h"
+ #include "expr/node_algorithm.h"
+ #include "expr/term_context.h"
+ #include "proof/conv_proof_generator.h"
++#include "proof/eager_proof_generator.h"
+ #include "proof/proof_checker.h"
+ #include "proof/proof_node_algorithm.h"
+ #include "rewriter/rewrite_db_term_process.h"
+@@ -306,6 +308,12 @@
+         handledMacro = true;
+       }
+       break;
++    case ProofRewriteRule::MACRO_ARRAYS_NORMALIZE_CONSTANT:
++      if (ensureProofMacroArraysNormalizeConstant(cdp, eq))
++      {
++        handledMacro = true;
++      }
++      break;
+     case ProofRewriteRule::MACRO_BV_EXTRACT_CONCAT:
+     case ProofRewriteRule::MACRO_BV_OR_SIMPLIFY:
+     case ProofRewriteRule::MACRO_BV_AND_SIMPLIFY:
+@@ -1880,6 +1888,120 @@
+   return false;
+ }
+ 
++bool BasicRewriteRCons::ensureProofMacroArraysNormalizeConstant(CDProof* cdp,
++                                                                const Node& eq)
++{
++  Trace("brc-macro") << "Expand arrays normalize constant " << eq << std::endl;
++  Node lhs = eq[0];
++  Node rhs = eq[1];
++  if (lhs.getKind() != Kind::STORE)
++  {
++    return false;
++  }
++  // Find the underlying STORE_ALL constant arrays for both sides.
++  Node baseLhs = lhs[0];
++  while (baseLhs.getKind() == Kind::STORE)
++  {
++    baseLhs = baseLhs[0];
++  }
++  Node baseRhs = rhs;
++  while (baseRhs.getKind() == Kind::STORE)
++  {
++    baseRhs = baseRhs[0];
++  }
++  if (baseLhs.getKind() != Kind::STORE_ALL || baseLhs != baseRhs)
++  {
++    return false;
++  }
++  Node defaultVal = baseLhs.getConst<ArrayStoreAll>().getValue();
++  NodeManager* nm = nodeManager();
++  TConvProofGenerator tcpg(d_env, nullptr, TConvPolicy::FIXPOINT);
++  EagerProofGenerator epg(d_env);
++
++  Node curr = lhs;
++  Node idx = lhs[1];
++  Node val = lhs[2];
++  while (curr[0].getKind() == Kind::STORE)
++  {
++    Node arr = curr[0];
++    if (arr[1] == idx)
++    {
++      // array-store-overwrite: (store (store a i e) i v) = (store a i v)
++      Node next = nm->mkNode(Kind::STORE, arr[0], idx, val);
++      tcpg.addRewriteStep(curr,
++                          next,
++                          nullptr,
++                          false,
++                          TrustId::MACRO_THEORY_REWRITE_RCONS_SIMPLE);
++      curr = next;
++      if (val != defaultVal)
++      {
++        break;
++      }
++    }
++    else if (idx < arr[1] || val == defaultVal)
++    {
++      // array-store-swap: (store (store a k e) i v) = (store (store a i v) k e)
++      Node inner = nm->mkNode(Kind::STORE, arr[0], idx, val);
++      Node swapped = nm->mkNode(Kind::STORE, inner, arr[1], arr[2]);
++      tcpg.addRewriteStep(curr,
++                          swapped,
++                          nullptr,
++                          false,
++                          TrustId::MACRO_THEORY_REWRITE_RCONS_SIMPLE);
++      curr = inner;
++    }
++    else
++    {
++      break;
++    }
++  }
++
++  // If writing the default value at the base constant array, prove
++  // (store baseLhs idx defaultVal) = baseLhs via:
++  //   1. (select baseLhs idx) = defaultVal       [ARRAYS_SELECT_CONST]
++  //   2. (store baseLhs idx (select baseLhs idx)) = (store baseLhs idx defaultVal) [CONG]
++  //   3. (store baseLhs idx defaultVal) = (store baseLhs idx (select baseLhs idx)) [SYMM]
++  //   4. (store baseLhs idx (select baseLhs idx)) = baseLhs [array-store-self]
++  if (curr[0] == baseLhs && val == defaultVal)
++  {
++    Node sel = nm->mkNode(Kind::SELECT, baseLhs, idx);
++    Node storeSelf = nm->mkNode(Kind::STORE, baseLhs, idx, sel);
++    TConvProofGenerator tcpgSel(d_env, nullptr, TConvPolicy::ONCE);
++    tcpgSel.addTheoryRewriteStep(
++        sel, defaultVal, ProofRewriteRule::ARRAYS_SELECT_CONST);
++    std::shared_ptr<ProofNode> pfnCong = tcpgSel.getProofForRewriting(storeSelf);
++    if (pfnCong == nullptr || pfnCong->getResult() != storeSelf.eqNode(curr))
++    {
++      return false;
++    }
++    CDProof cdpSym(d_env);
++    cdpSym.addProof(pfnCong);
++    cdpSym.addStep(
++        curr.eqNode(storeSelf), ProofRule::SYMM, {storeSelf.eqNode(curr)}, {});
++    epg.setProofFor(curr.eqNode(storeSelf),
++                    cdpSym.getProofFor(curr.eqNode(storeSelf)));
++    tcpg.addRewriteStep(curr, storeSelf, &epg);
++    tcpg.addRewriteStep(storeSelf,
++                        baseLhs,
++                        nullptr,
++                        false,
++                        TrustId::MACRO_THEORY_REWRITE_RCONS_SIMPLE);
++  }
++
++  std::shared_ptr<ProofNode> pfn = tcpg.getProofForRewriting(lhs);
++  if (pfn != nullptr && pfn->getResult() == eq)
++  {
++    Trace("brc-macro") << "...proof is " << *pfn.get() << std::endl;
++    cdp->addProof(pfn);
++    return true;
++  }
++  Trace("brc-macro") << "...failed, got "
++                     << (pfn != nullptr ? pfn->getResult() : Node::null())
++                     << std::endl;
++  return false;
++}
++
+ bool BasicRewriteRCons::ensureProofArithPolyNormRel(CDProof* cdp,
+                                                     const Node& eq)
+ {
+--- a/test/regress/cli/CMakeLists.txt
++++ b/test/regress/cli/CMakeLists.txt
+@@ -1710,6 +1710,8 @@
+   regress0/proofs/cpc-define-fun-ho-order.smt2
+   regress0/proofs/cpc-define-fun-sharing.smt2
+   regress0/proofs/cpc-no-let.smt2
++  regress0/proofs/cpc-arrays-normalize-constant.smt2
++  regress0/proofs/cpc-arrays-normalize-constant-multi.smt2
+   regress0/proofs/bv-ite-const-cond.smt2
+   regress0/proofs/bv-mul-pow2-neg-middle.smt2
+   regress0/proofs/bvrewrite-concat-merge.smt2
+--- /dev/null
++++ b/test/regress/cli/regress0/proofs/cpc-arrays-normalize-constant.smt2
+@@ -0,0 +1,7 @@
++; REQUIRES: unrestricted-mode
++; COMMAND-LINE: --arrays-exp --check-proofs --check-proofs-complete --proof-granularity=dsl-rewrite
++; EXPECT: unsat
++(set-logic QF_ALL)
++(assert (not (= (store ((as const (Array Int Int)) 0) 9 0)
++                ((as const (Array Int Int)) 0))))
++(check-sat)
+--- /dev/null
++++ b/test/regress/cli/regress0/proofs/cpc-arrays-normalize-constant-multi.smt2
+@@ -0,0 +1,7 @@
++; REQUIRES: unrestricted-mode
++; COMMAND-LINE: --arrays-exp --check-proofs --check-proofs-complete --proof-granularity=dsl-rewrite
++; EXPECT: unsat
++(set-logic QF_ALL)
++(assert (not (= (store (store (store ((as const (Array Int Int)) 0) 2 5) 9 7) 9 0)
++                (store ((as const (Array Int Int)) 0) 2 5))))
++(check-sat)

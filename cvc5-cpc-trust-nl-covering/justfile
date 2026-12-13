@@ -67,7 +67,7 @@ fix: checkout
     CVC5_CMD=("{{tool}}" cvc5 "{{cvc5_version}}")
     if git apply --numstat fix.patch | awk '{print $3}' | grep -qv '^proofs/eo/'; then
         if [ ! -d cvc5/build ]; then
-            (cd cvc5 && ./configure.sh --auto-download)
+            (cd cvc5 && ./configure.sh unrestricted --auto-download)
         fi
         jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
         cmake --build cvc5/build -j"$jobs" --target cvc5-bin

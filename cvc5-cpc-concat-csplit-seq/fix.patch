@@ -1,0 +1,71 @@
+--- a/proofs/eo/cpc/programs/Strings.eo
++++ b/proofs/eo/cpc/programs/Strings.eo
+@@ -926,6 +926,20 @@
+ ; return: true if the length of s evaluates to one, false otherwise.
+ (define $str_check_length_one ((s String)) (eo::is_eq (eo::len s) 1))
+ 
++; program: $seq_check_length_one
++; args:
++; - s (Seq U): The string or sequence term.
++; return: >
++;   true if s is a string literal of length one or a seq.unit application,
++;   false otherwise.
++(program $seq_check_length_one ((U Type) (e U) (s (Seq U)))
++  :signature ((Seq U)) Bool
++  (
++  (($seq_check_length_one (seq.unit e)) true)
++  (($seq_check_length_one s)            (eo::is_eq (eo::len s) 1))
++  )
++)
++
+ ; Flatten constants in str.++ application s. Notice that the rewritten form
+ ; of strings in cvc5 are such that constants are grouped into constants of
+ ; length >=1 which we call "word" constants. For example, the cvc5 rewritten
+--- a/proofs/eo/cpc/rules/Strings.eo
++++ b/proofs/eo/cpc/rules/Strings.eo
+@@ -94,8 +94,8 @@
+         t1
+         u
+         (eo::requires
+-          ($str_check_length_one s1)
+-          true ; checks if char
++          ($seq_check_length_one s1)
++          true ; checks if char or seq.unit
+           (=
+             u
+             (eo::ite rev
+--- a/test/regress/cli/CMakeLists.txt
++++ b/test/regress/cli/CMakeLists.txt
+@@ -1710,6 +1710,8 @@
+   regress0/proofs/cpc-define-fun-ho-order.smt2
+   regress0/proofs/cpc-define-fun-sharing.smt2
+   regress0/proofs/cpc-no-let.smt2
++  regress0/proofs/cpc-concat-csplit-seq.smt2
++  regress0/proofs/cpc-concat-csplit-seq-fwd.smt2
+   regress0/proofs/bv-ite-const-cond.smt2
+   regress0/proofs/bv-mul-pow2-neg-middle.smt2
+   regress0/proofs/bvrewrite-concat-merge.smt2
+--- /dev/null
++++ b/test/regress/cli/regress0/proofs/cpc-concat-csplit-seq.smt2
+@@ -0,0 +1,9 @@
++; COMMAND-LINE: --check-proofs --check-proofs-complete --proof-granularity=dsl-rewrite
++; EXPECT: unsat
++(set-logic QF_SLIA)
++(declare-const x Int)
++(declare-const y Int)
++(declare-const s (Seq Int))
++(assert (= (seq.++ s (seq.unit x)) (seq.++ (seq.unit 1) (seq.unit 2))))
++(assert (= (seq.++ (seq.unit x) (seq.unit y)) (seq.++ (seq.unit 3) (seq.unit 4))))
++(check-sat)
+--- /dev/null
++++ b/test/regress/cli/regress0/proofs/cpc-concat-csplit-seq-fwd.smt2
+@@ -0,0 +1,9 @@
++; COMMAND-LINE: --check-proofs --check-proofs-complete --proof-granularity=dsl-rewrite
++; EXPECT: unsat
++(set-logic QF_SLIA)
++(declare-const x Int)
++(declare-const y Int)
++(declare-const s (Seq Int))
++(assert (= (seq.++ (seq.unit x) s) (seq.++ (seq.unit 1) (seq.unit 2))))
++(assert (= (seq.++ (seq.unit y) (seq.unit x)) (seq.++ (seq.unit 3) (seq.unit 4))))
++(check-sat)

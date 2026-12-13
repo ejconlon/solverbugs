@@ -1,0 +1,237 @@
+--- a/src/theory/arrays/inference_manager.h
++++ b/src/theory/arrays/inference_manager.h
+@@ -53,6 +53,11 @@
+                   Node exp,
+                   ProofRule pfr,
+                   LemmaProperty p = LemmaProperty::NONE);
++  /**
++   * Send the congruence lemma (a = b) => (select(a, idx) = select(b, idx)),
++   * with a proof when proofs are enabled.
++   */
++  bool selectCongruenceLemma(TNode a, TNode b, Node idx);
+ 
+  private:
+   /**
+--- a/src/theory/arrays/inference_manager.cpp
++++ b/src/theory/arrays/inference_manager.cpp
+@@ -13,6 +13,9 @@
+ #include "theory/arrays/inference_manager.h"
+ 
+ #include "options/smt_options.h"
++#include "proof/proof.h"
++#include "proof/proof_node_manager.h"
++#include "proof/proof_rule_checker.h"
+ #include "proof/trust_id.h"
+ #include "theory/builtin/proof_checker.h"
+ #include "theory/theory.h"
+@@ -76,6 +79,33 @@
+   return lemma(lem, id, p);
+ }
+ 
++bool InferenceManager::selectCongruenceLemma(TNode a, TNode b, Node idx)
++{
++  NodeManager* nm = nodeManager();
++  Node eqAB = a.eqNode(b);
++  Node selA = nm->mkNode(Kind::SELECT, a, idx);
++  Node selB = nm->mkNode(Kind::SELECT, b, idx);
++  Node eqSel = selA.eqNode(selB);
++  Node lem = eqAB.impNode(eqSel);
++  if (isProofEnabled())
++  {
++    CDProof cdp(d_env);
++    Node eqIdx = idx.eqNode(idx);
++    cdp.addStep(eqIdx, ProofRule::REFL, {}, {idx});
++    cdp.addStep(eqSel,
++                ProofRule::CONG,
++                {eqAB, eqIdx},
++                {ProofRuleChecker::mkKindNode(nm, Kind::SELECT)});
++    std::shared_ptr<ProofNode> pf = cdp.getProofFor(eqSel);
++    std::vector<Node> assumps{eqAB};
++    std::shared_ptr<ProofNode> pfScoped =
++        d_env.getProofNodeManager()->mkScope(pf, assumps);
++    TrustNode tlem = d_lemmaPg->mkTrustNode(lem, pfScoped, false);
++    return trustedLemma(tlem, InferenceId::ARRAYS_EXT);
++  }
++  return lemma(lem, InferenceId::ARRAYS_EXT);
++}
++
+ void InferenceManager::convert(ProofRule& id,
+                                Node conc,
+                                Node exp,
+--- a/src/theory/arrays/theory_arrays.cpp
++++ b/src/theory/arrays/theory_arrays.cpp
+@@ -27,6 +27,7 @@
+ #include "theory/decision_manager.h"
+ #include "theory/theory_model.h"
+ #include "theory/trust_substitutions.h"
++#include "theory/type_enumerator.h"
+ #include "theory/valuation.h"
+ 
+ using namespace std;
+@@ -959,7 +960,8 @@
+           << std::endl;
+       return;
+     }
+-    else if (!d_mayEqualEqualityEngine.areEqual(r1[0], r2[0]))
++    else if (!d_mayEqualEqualityEngine.areEqual(r1[0], r2[0])
++             && !d_equalityEngine->areEqual(r1[0], r2[0]))
+     {
+       return;
+     }
+@@ -1732,28 +1734,76 @@
+     DefValMap::iterator it = d_defValues.find(mayRepA);
+     DefValMap::iterator it2 = d_defValues.find(mayRepB);
+     TNode defValue;
++    bool skipMayEqualMerge = false;
+ 
+     if (it != d_defValues.end())
+     {
+       defValue = (*it).second;
+-      if ((it2 != d_defValues.end() && (defValue != (*it2).second))
+-          || (mayRepA.isConst() && mayRepB.isConst() && mayRepA != mayRepB))
++      bool diffDefVals =
++          (it2 != d_defValues.end() && (defValue != (*it2).second));
++      bool diffConstReps =
++          (mayRepA.isConst() && mayRepB.isConst() && mayRepA != mayRepB);
++      if (diffDefVals)
++      {
++        // Two write-chains with distinct default values are being equated.
++        // Emit select-congruence lemmas on numStores + 1 distinct index
++        // constants (or all indices if the index sort is smaller). Over an
++        // infinite (or larger finite) index sort, pigeonhole forces a conflict;
++        // over a small finite index sort, this enforces full extensionality.
++        size_t numStores = 0;
++        for (TNode mayRep : {mayRepA, mayRepB})
++        {
++          eq::EqClassIterator eqcIt(mayRep, &d_mayEqualEqualityEngine);
++          for (; !eqcIt.isFinished(); ++eqcIt)
++          {
++            TNode cur = *eqcIt;
++            if (cur.getKind() == Kind::STORE)
++            {
++              if (cur.isConst())
++              {
++                while (cur.getKind() == Kind::STORE)
++                {
++                  ++numStores;
++                  cur = cur[0];
++                }
++              }
++              else
++              {
++                ++numStores;
++              }
++            }
++          }
++        }
++        TypeNode indexType = a.getType().getArrayIndexType();
++        TypeEnumerator te(indexType);
++        for (size_t k = 0; k <= numStores && !te.isFinished(); ++k, ++te)
++        {
++          d_im.selectCongruenceLemma(a, b, *te);
++        }
++        skipMayEqualMerge = true;
++      }
++      else if (diffConstReps)
+       {
+-        throw LogicException(
+-            "Array theory solver does not yet support write-chains connecting "
+-            "two different constant arrays");
++        // Both representatives are distinct constant arrays with the same
++        // default value (e.g. (as const 0) and (store (as const 0) 5 1)).
++        // Do not merge them in d_mayEqualEqualityEngine (which treats distinct
++        // constants as inconsistent); both classes keep the same default value.
++        skipMayEqualMerge = true;
+       }
+     }
+     else if (it2 != d_defValues.end())
+     {
+       defValue = (*it2).second;
+     }
+-    d_mayEqualEqualityEngine.assertEquality(a.eqNode(b), true, d_true);
+-    Assert(d_mayEqualEqualityEngine.consistent());
+-    if (!defValue.isNull())
++    if (!skipMayEqualMerge)
+     {
+-      mayRepA = d_mayEqualEqualityEngine.getRepresentative(a);
+-      d_defValues[mayRepA] = defValue;
++      d_mayEqualEqualityEngine.assertEquality(a.eqNode(b), true, d_true);
++      Assert(d_mayEqualEqualityEngine.consistent());
++      if (!defValue.isNull())
++      {
++        mayRepA = d_mayEqualEqualityEngine.getRepresentative(a);
++        d_defValues[mayRepA] = defValue;
++      }
+     }
+ 
+     checkRowLemmas(a, b);
+--- a/test/regress/cli/CMakeLists.txt
++++ b/test/regress/cli/CMakeLists.txt
+@@ -140,6 +140,10 @@
+   regress0/arrays/constarr.smt2
+   regress0/arrays/constarr2.cvc.smt2
+   regress0/arrays/constarr2.smt2
++  regress0/arrays/const-arr-write-chain-unsat.smt2
++  regress0/arrays/const-arr-write-chain-multi-unsat.smt2
++  regress0/arrays/const-arr-write-chain-same-def-sat.smt2
++  regress0/arrays/const-arr-write-chain-bool-sat.smt2
+   regress0/arrays/dd_ios_t1_norm_op.smt2
+   regress0/arrays/dd_storecomm_norm_op.smt2
+   regress0/arrays/incorrect1.smtv1.smt2
+--- /dev/null
++++ b/test/regress/cli/regress0/arrays/const-arr-write-chain-unsat.smt2
+@@ -0,0 +1,9 @@
++; REQUIRES: unrestricted-mode
++; COMMAND-LINE: --arrays-exp --check-proofs --check-proofs-complete
++; EXPECT: unsat
++(set-logic QF_ALIA)
++(declare-const a (Array Int Int))
++(declare-const i Int)
++(assert (= a (store ((as const (Array Int Int)) 0) i 1)))
++(assert (= a (store ((as const (Array Int Int)) 2) i 1)))
++(check-sat)
+--- /dev/null
++++ b/test/regress/cli/regress0/arrays/const-arr-write-chain-multi-unsat.smt2
+@@ -0,0 +1,15 @@
++; REQUIRES: unrestricted-mode
++; COMMAND-LINE: --arrays-exp --check-proofs --check-proofs-complete
++; EXPECT: unsat
++(set-logic QF_ALIA)
++(declare-const x (Array Int Int))
++(declare-const y (Array Int Int))
++(declare-const z (Array Int Int))
++(declare-const i Int)
++(declare-const j Int)
++(declare-const k Int)
++(assert (= x (store ((as const (Array Int Int)) 0) i 1)))
++(assert (= y (store x j 2)))
++(assert (= z (store ((as const (Array Int Int)) 2) k 3)))
++(assert (= y z))
++(check-sat)
+--- /dev/null
++++ b/test/regress/cli/regress0/arrays/const-arr-write-chain-same-def-sat.smt2
+@@ -0,0 +1,9 @@
++; REQUIRES: unrestricted-mode
++; COMMAND-LINE: --arrays-exp --produce-models --check-models
++; EXPECT: sat
++(set-logic QF_ALIA)
++(declare-const a (Array Int Int))
++(declare-const i Int)
++(assert (= a (store ((as const (Array Int Int)) 0) i 1)))
++(assert (= a (store ((as const (Array Int Int)) 0) 5 1)))
++(check-sat)
+--- /dev/null
++++ b/test/regress/cli/regress0/arrays/const-arr-write-chain-bool-sat.smt2
+@@ -0,0 +1,12 @@
++; REQUIRES: unrestricted-mode
++; COMMAND-LINE: --arrays-exp --produce-models --check-models
++; EXPECT: sat
++(set-logic QF_ALL)
++(declare-const a (Array Bool Int))
++(declare-const b (Array Bool Int))
++(declare-const x Bool)
++(declare-const y Bool)
++(assert (= a (store ((as const (Array Bool Int)) 0) x 1)))
++(assert (= b (store ((as const (Array Bool Int)) 1) y 0)))
++(assert (= a b))
++(check-sat)
